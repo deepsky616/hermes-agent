@@ -4162,6 +4162,26 @@ class TelegramAdapter(BasePlatformAdapter):
                     exc_info=True,
                 )
 
+    async def stop_typing(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Stop typing indicator by sending cancel action."""
+        if self._bot:
+            message_thread_id: Optional[int] = None
+            try:
+                _thread_str = self._metadata_thread_id(metadata) if metadata else None
+                message_thread_id = int(_thread_str) if _thread_str else None
+                await self._bot.send_chat_action(
+                    chat_id=int(chat_id),
+                    action="cancel",
+                    message_thread_id=message_thread_id,
+                )
+            except Exception as e:
+                logger.debug(
+                    "[%s] Failed to stop Telegram typing indicator: %s",
+                    self.name,
+                    e,
+                    exc_info=True,
+                )
+
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         """Get information about a Telegram chat."""
         if not self._bot:

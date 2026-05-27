@@ -135,6 +135,9 @@ class GatewayStreamConsumer:
         self._initial_reply_to_id = initial_reply_to_id
         self._queue: queue.Queue = queue.Queue()
         self._accumulated = ""
+        # Track whether we've sent the initial typing indicator
+        self._typing_sent = False
+        # message_id is set by run() on first successful send; None before that
         self._message_id: Optional[str] = None
         # Wall-clock timestamp (time.monotonic) when ``_message_id`` was
         # first assigned from a successful first-send.  Used by the
@@ -286,6 +289,39 @@ class GatewayStreamConsumer:
     def finish(self) -> None:
         """Signal that the stream is complete."""
         self._queue.put(_DONE)
+
+    async def _send_typing_indicator(self) -> None:
+        """Send typing indicator if not already sent."""
+        if self._typing_sent:
+            return
+        try:
+            await self.adapter.send_typing(self.chat_id, metadata=self.metadata)
+            self._typing_sent = True
+        except Exception:
+            pass
+
+    async def _stop_typing_indicator(self) -> None:
+        """Stop typing indicator.
+
+        Idempotent — safe to call multiple times even if typing was never
+        started.  Does NOT check _typing_sent because the outer gateway may
+        have started a persistent typing loop (_keep_typing) before the
+        stream consumer was created; in that case _typing_sent is False
+        but the typing bubble is still visible and must be cancelled.
+        """
+        try:
+            stop_typing = getattr(self.adapter, "stop_typing", None)
+            if stop_typing is not None:
+                try:
+                    await stop_typing(self.chat_id, metadata=self.metadata)
+                except TypeError:
+                    # Backward compatibility for adapters/tests that still
+                    # expose stop_typing(chat_id) without metadata.
+                    await stop_typing(self.chat_id)
+        except Exception:
+            pass
+        finally:
+            self._typing_sent = False
 
     # ── Think-block filtering ────────────────────────────────────────
     # Models like MiniMax emit inline <think>...</think> blocks in their
@@ -440,6 +476,9 @@ class GatewayStreamConsumer:
                         if isinstance(item, tuple) and len(item) == 2 and item[0] is _COMMENTARY:
                             commentary_text = item[1]
                             break
+                        # Only show typing when we receive actual text content
+                        if item:
+                            await self._send_typing_indicator()
                         self._filter_and_accumulate(item)
                     except queue.Empty:
                         break
@@ -507,6 +546,7 @@ class GatewayStreamConsumer:
                             self._message_id = None
                             self._fallback_final_send = False
                             self._fallback_prefix = ""
+                        await self._stop_typing_indicator()
                         continue
 
                     # Existing message: edit it with the first chunk, then
@@ -582,6 +622,7 @@ class GatewayStreamConsumer:
                             )
                         elif not self._already_sent:
                             self._final_response_sent = await self._send_or_edit(self._accumulated)
+                    await self._stop_typing_indicator()
                     return
 
                 if commentary_text is not None:
@@ -627,7 +668,7 @@ class GatewayStreamConsumer:
         except asyncio.CancelledError:
             # Best-effort final edit on cancellation
             _best_effort_ok = False
-            if self._accumulated and self._message_id:
+            if self._accumulated and getattr(self, '_message_id', None):
                 try:
                     _best_effort_ok = bool(await self._send_or_edit(self._accumulated))
                 except Exception:
@@ -641,8 +682,19 @@ class GatewayStreamConsumer:
             # "Let me search…") had been delivered, not the real answer.
             if _best_effort_ok and not self._final_response_sent:
                 self._final_response_sent = True
+            # Typing indicator must be stopped on cancellation too
+            await self._stop_typing_indicator()
         except Exception as e:
             logger.error("Stream consumer error: %s", e)
+            await self._stop_typing_indicator()
+        finally:
+            # Ensure typing is stopped on ALL exit paths: normal completion,
+            # segment break, cancellation, and errors.  The stop helper is
+            # idempotent, so this safety net is harmless if an earlier path
+            # already stopped the indicator.
+            if not hasattr(self, '_typing_cleanup_done'):
+                self._typing_cleanup_done = True
+                await self._stop_typing_indicator()
 
     # Pattern to strip MEDIA:<path> tags (including optional surrounding quotes).
     # Matches the simple cleanup regex used by the non-streaming path in
@@ -858,6 +910,9 @@ class GatewayStreamConsumer:
         self._final_response_sent = True
         self._last_sent_text = chunks[-1]
         self._fallback_prefix = ""
+
+        # Stop typing indicator when fallback final is complete
+        await self._stop_typing_indicator()
 
     def _is_flood_error(self, result) -> bool:
         """Check if a SendResult failure is due to flood control / rate limiting."""
