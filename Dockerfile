@@ -7,6 +7,23 @@ FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie@sha256:b3c543b6c4f23a5f2df228
 # our Debian 13 (trixie, glibc 2.41) runtime.  Bumping to a new Node major
 # is a one-line ARG change; see #4977.
 FROM node:22-bookworm-slim@sha256:7af03b14a13c8cdd38e45058fd957bf00a72bbe17feac43b1c15a689c029c732 AS node_source
+
+# Debian trixie's Git lacks the fixes for GHSA-vp2w-7xxj-jvxr. Build the
+# upstream security release on the same base as the runtime.
+FROM debian:13.4 AS git_source
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    ca-certificates cargo curl gcc gettext libc6-dev libcurl4-openssl-dev \
+    libexpat1-dev libpcre2-dev libssl-dev make perl python3 rustc xz-utils zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp/git
+# hadolint ignore=DL4006
+RUN curl -fsSL -o git.tar.xz https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz && \
+    echo "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  git.tar.xz" | sha256sum -c - && \
+    tar -xJf git.tar.xz --strip-components=1 && \
+    make -j"$(nproc)" prefix=/usr/local DESTDIR=/opt/git \
+        NO_TCLTK=YesPlease USE_LIBPCRE2=YesPlease PYTHON_PATH=/usr/bin/python3 install
+
 FROM debian:13.4
 
 # Disable Python stdout buffering to ensure logs are printed immediately
@@ -25,8 +42,13 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/.playwright
 # hermes process, the dashboard, and per-profile gateways.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    ca-certificates curl python3 ripgrep ffmpeg gcc python3-dev libffi-dev procps git openssh-client docker-cli xz-utils && \
+    ca-certificates curl python3 ripgrep ffmpeg gcc python3-dev libffi-dev procps \
+    gettext-base libcurl4t64 liberror-perl libexpat1 libpcre2-8-0 libssl3t64 \
+    openssh-client docker-cli xz-utils zlib1g && \
     rm -rf /var/lib/apt/lists/*
+COPY --from=git_source /opt/git/usr/local/ /usr/local/
+RUN test "$(git --version)" = "git version 2.56.1" && \
+    test -x "$(git --exec-path)/git-remote-https"
 
 # ---------- s6-overlay install ----------
 # s6-overlay provides supervision for the main hermes process, the dashboard,
