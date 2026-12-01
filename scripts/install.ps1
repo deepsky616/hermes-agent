@@ -477,6 +477,21 @@ function Test-Python {
     return $false
 }
 
+function Test-PatchedGitVersion([string]$VersionOutput) {
+    if ($VersionOutput -notmatch '^git version (\d+)\.(\d+)\.(\d+)(?:\.windows\.\d+)?$') {
+        return $false
+    }
+
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    $patch = [int]$Matches[3]
+    if ($major -gt 2 -or ($major -eq 2 -and $minor -gt 56)) { return $true }
+    if ($major -ne 2 -or $minor -lt 50) { return $false }
+    if ($minor -eq 50) { return ($patch -ge 2) }
+    if ($minor -eq 51) { return ($patch -ge 3) }
+    return ($patch -ge 1)
+}
+
 function Install-Git {
     <#
     .SYNOPSIS
@@ -485,7 +500,7 @@ function Install-Git {
 
     Priority order (deliberately simple -- no winget, no registry, no system
     package manager):
-      1. Existing ``git`` on PATH -- use it as-is (the common fast path).
+      1. Use a patched Git already on PATH or in the Hermes-managed directory.
       2. Download **PortableGit** from the official git-for-windows GitHub
          release (self-extracting 7z.exe) and unpack it to
          ``%LOCALAPPDATA%\hermes\git`` -- never touches system Git, never
@@ -511,19 +526,36 @@ function Install-Git {
     #>
     Write-Info "Checking Git..."
 
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        $version = git --version
-        Write-Success "Git found ($version)"
-        Set-GitBashEnvVar
-        return $true
+    $gitDir = [IO.Path]::GetFullPath((Join-Path $HermesHome "git"))
+    $managedGit = Join-Path $gitDir "cmd\git.exe"
+    $gitCommand = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($gitCommand) {
+        $version = & $gitCommand.Source --version
+        if (Test-PatchedGitVersion $version) {
+            Write-Success "Git found ($version)"
+            Set-GitBashEnvVar -GitExe $gitCommand.Source
+            return $true
+        }
+        if (-not $gitCommand.Source.StartsWith("$gitDir\", [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Err "Git on PATH is missing the November 2026 security fixes ($version)."
+            Write-Info "Update Git for Windows from https://git-scm.com/download/win, then re-run the installer."
+            return $false
+        }
     }
 
-    # Download PortableGit into $HermesHome\git.  Always works as long as
-    # we can reach github.com -- no admin, no winget, no reliance on the
-    # user's possibly-broken system Git install.
-    Write-Info "Git not found -- downloading PortableGit to $HermesHome\git\ ..."
-    Write-Info "(no admin rights required; isolated from any system Git install)"
+    if (Test-Path -LiteralPath $managedGit -PathType Leaf) {
+        $version = & $managedGit --version
+        if (Test-PatchedGitVersion $version) {
+            $env:Path = "$(Split-Path $managedGit -Parent);$env:Path"
+            Write-Success "Git found ($version)"
+            Set-GitBashEnvVar -GitExe $managedGit
+            return $true
+        }
+    }
 
+    Write-Info "Installing patched portable Git in $gitDir ..."
+    $tmpFile = $null
+    $stagingDir = $null
     try {
         $arch = if ([Environment]::Is64BitOperatingSystem) {
             # Detect ARM64 vs x64 explicitly; PortableGit ships separate assets.
@@ -545,57 +577,67 @@ function Install-Git {
         # routinely hit the limit, breaking the installer.
         # Static github.com/.../releases/download/<tag>/<asset> URLs
         # are not subject to the API rate limit.
-        $gitTag    = "v2.54.0.windows.1"
-        $gitVer    = "2.54.0"
-        $gitVerTag = "$gitVer.windows.1"
+        $gitTag = "v2.56.1.windows.2"
+        $gitVer = $gitTag.Substring(1).Replace(".windows.", ".")
 
         if ($arch -eq "32-bit-mingit") {
-            Write-Warn "32-bit Windows detected -- PortableGit is 64-bit only.  Installing MinGit 32-bit as a last resort; bash-dependent Hermes features (terminal tool, agent-browser) will not work on this machine."
-            $assetName    = "MinGit-$gitVer-32-bit.zip"
-            $downloadIsZip = $true
+            Write-Warn "32-bit Windows detected -- PortableGit is 64-bit only. Installing MinGit 32-bit; Bash-dependent Hermes features are unavailable."
+            $assetName = "MinGit-$gitVer-32-bit.zip"
+            $expectedSha256 = "b6bd0d1622437f11bb9183b9eea50ef0b1d5f172bc2f4b645f774473b51b0036"
         } elseif ($arch -eq "arm64") {
-            $assetName    = "PortableGit-$gitVer-arm64.7z.exe"
-            $downloadIsZip = $false
+            $assetName = "PortableGit-$gitVer-arm64.7z.exe"
+            $expectedSha256 = "6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e"
         } else {
-            $assetName    = "PortableGit-$gitVer-64-bit.7z.exe"
-            $downloadIsZip = $false
+            $assetName = "PortableGit-$gitVer-64-bit.7z.exe"
+            $expectedSha256 = "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"
         }
 
         $downloadUrl = "https://github.com/git-for-windows/git/releases/download/$gitTag/$assetName"
-        $downloadExt = if ($downloadIsZip) { "zip" } else { "7z.exe" }
-        $tmpFile = "$env:TEMP\$assetName"
-        $gitDir = "$HermesHome\git"
+        $installId = [Guid]::NewGuid().ToString("N")
+        $tmpFile = Join-Path $env:TEMP "$installId-$assetName"
+        $stagingDir = "$gitDir.new-$installId"
+        $previousDir = "$gitDir.old-$installId"
 
-        Write-Info "Downloading $assetName (Git for Windows $gitVerTag)..."
+        Write-Info "Downloading $assetName ($gitTag)..."
         Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpFile -UseBasicParsing
-
-        if (Test-Path $gitDir) {
-            Write-Info "Removing previous Git install at $gitDir ..."
-            Remove-Item -Recurse -Force $gitDir
+        if ((Get-FileHash -LiteralPath $tmpFile -Algorithm SHA256).Hash -ne $expectedSha256) {
+            throw "SHA-256 verification failed for $assetName"
         }
-        New-Item -ItemType Directory -Path $gitDir -Force | Out-Null
 
-        if ($downloadIsZip) {
-            Expand-Archive -Path $tmpFile -DestinationPath $gitDir -Force
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        if ($arch -eq "32-bit-mingit") {
+            Expand-Archive -LiteralPath $tmpFile -DestinationPath $stagingDir -Force
         } else {
-            # PortableGit is a self-extracting 7z archive.  Invoke it with
-            # `-o<target> -y` (silent) to extract to $gitDir.  No 7z install
-            # required; it's fully self-contained.
-            Write-Info "Extracting PortableGit to $gitDir ..."
             $extractProc = Start-Process -FilePath $tmpFile `
-                -ArgumentList "-o`"$gitDir`"", "-y" `
+                -ArgumentList "-o`"$stagingDir`"", "-y" `
                 -NoNewWindow -Wait -PassThru
             if ($extractProc.ExitCode -ne 0) {
                 throw "PortableGit extraction failed (exit code $($extractProc.ExitCode))"
             }
         }
-        Remove-Item -Force $tmpFile -ErrorAction SilentlyContinue
 
-        # PortableGit layout: cmd\git.exe + bin\bash.exe + usr\bin\ (coreutils)
-        # MinGit layout:      cmd\git.exe + usr\bin\bash.exe (if present)
-        $gitExe = "$gitDir\cmd\git.exe"
-        if (-not (Test-Path $gitExe)) {
-            throw "Git extraction did not produce git.exe at $gitExe"
+        $stagedGit = Join-Path $stagingDir "cmd\git.exe"
+        if (-not (Test-Path -LiteralPath $stagedGit -PathType Leaf)) {
+            throw "Git extraction did not produce git.exe"
+        }
+        $version = & $stagedGit --version
+        if ($version -ne "git version $($gitTag.Substring(1))") {
+            throw "Portable Git reported an unexpected version ($version)"
+        }
+
+        if (Test-Path -LiteralPath $gitDir) {
+            Move-Item -LiteralPath $gitDir -Destination $previousDir
+        }
+        try {
+            Move-Item -LiteralPath $stagingDir -Destination $gitDir
+        } catch {
+            if (Test-Path -LiteralPath $previousDir) {
+                Move-Item -LiteralPath $previousDir -Destination $gitDir
+            }
+            throw
+        }
+        if (Test-Path -LiteralPath $previousDir) {
+            Remove-Item -LiteralPath $previousDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
         # Add to session PATH so the rest of this install run can use git.
@@ -622,9 +664,8 @@ function Install-Git {
             [Environment]::SetEnvironmentVariable("Path", ($userPathItems -join ";"), "User")
         }
 
-        $version = & $gitExe --version
-        Write-Success "Git $version installed to $gitDir (portable, user-scoped)"
-        Set-GitBashEnvVar
+        Write-Success "Git installed to $gitDir ($version, portable, user-scoped)"
+        Set-GitBashEnvVar -GitExe $managedGit
         return $true
     } catch {
         Write-Err "Could not install portable Git: $_"
@@ -633,47 +674,25 @@ function Install-Git {
         Write-Info "then re-run this installer.  Hermes needs Git Bash on Windows to run"
         Write-Info "shell commands (same as Claude Code and other coding agents)."
         return $false
+    } finally {
+        if ($tmpFile) {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-function Set-GitBashEnvVar {
+function Set-GitBashEnvVar([string]$GitExe) {
     <#
     .SYNOPSIS
     Locate ``bash.exe`` from an already-installed Git and persist the path in
     ``HERMES_GIT_BASH_PATH`` (User env scope) so Hermes can find it even before
     PATH propagation completes in a newly-spawned shell.
     #>
-    $candidates = @()
-
-    # Our own portable Git install is ALWAYS checked first, so a broken
-    # system Git doesn't hijack us.  If the user had a working system Git
-    # we'd have returned early from Install-Git's fast path and never called
-    # this with a system-Git-only installation anyway.
-    #
-    # Layouts:
-    #   PortableGit (our default): $HermesHome\git\bin\bash.exe
-    #   MinGit (32-bit fallback):  $HermesHome\git\usr\bin\bash.exe
-    $candidates += "$HermesHome\git\bin\bash.exe"       # PortableGit layout (primary)
-    $candidates += "$HermesHome\git\usr\bin\bash.exe"   # MinGit / PortableGit usr\bin fallback
-
-    # git.exe on PATH can tell us where the install root is
-    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($gitCmd) {
-        $gitExe = $gitCmd.Source
-        # Git for Windows (full installer): <root>\cmd\git.exe + <root>\bin\bash.exe
-        # MinGit:                           <root>\cmd\git.exe + <root>\usr\bin\bash.exe
-        $gitRoot = Split-Path (Split-Path $gitExe -Parent) -Parent
-        $candidates += "$gitRoot\bin\bash.exe"
-        $candidates += "$gitRoot\usr\bin\bash.exe"
-    }
-
-    # Standard system install locations as a final fallback.  Note:
-    # ProgramFiles(x86) can't be referenced via ${env:...} string interpolation
-    # because of the parens -- use [Environment]::GetEnvironmentVariable().
-    $candidates += "${env:ProgramFiles}\Git\bin\bash.exe"
-    $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
-    if ($pf86) { $candidates += "$pf86\Git\bin\bash.exe" }
-    $candidates += "${env:LocalAppData}\Programs\Git\bin\bash.exe"
+    $gitRoot = Split-Path (Split-Path $GitExe -Parent) -Parent
+    $candidates = @("$gitRoot\bin\bash.exe", "$gitRoot\usr\bin\bash.exe")
 
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path $candidate)) {
