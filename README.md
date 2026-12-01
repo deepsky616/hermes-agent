@@ -36,6 +36,8 @@ Use any model you want — [Nous Portal](https://portal.nousresearch.com), [Open
 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash
 ```
 
+Before installing or updating, make sure Git on `PATH` includes the [November 2026 Git security fixes](https://github.blog/open-source/git/git-security-vulnerabilities-announced-7/). Use Git 2.56.1 or later, or a patched package from your OS vendor.
+
 ### Windows (native, PowerShell) — Early Beta
 
 > **Heads up:** Native Windows support is **early beta**. It installs and runs, but hasn't been road-tested as broadly as our Linux/macOS/WSL2 paths. Please [file issues](https://github.com/NousResearch/hermes-agent/issues) when you hit rough edges. For the most battle-tested Windows setup today, run the Linux/macOS one-liner above inside **WSL2**.
@@ -46,9 +48,9 @@ Run this in PowerShell:
 iex (irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1)
 ```
 
-The installer handles everything: uv, Python 3.11, Node.js, ripgrep, ffmpeg, **and a portable Git Bash** (MinGit, unpacked to `%LOCALAPPDATA%\hermes\git` — no admin required, completely isolated from any system Git install).  Hermes uses this bundled Git Bash to run shell commands.
+The installer reuses Git for Windows if it includes the [November 2026 Git security fixes](https://github.blog/open-source/git/git-security-vulnerabilities-announced-7/). If an older system Git is on PATH, update Git for Windows and rerun the installer.
 
-If you already have Git installed, the installer detects it and uses that instead.  Otherwise a ~45MB MinGit download is all you need — it won't touch or interfere with any system Git.
+When Git is missing or the Hermes-managed copy needs an update, the installer downloads and verifies PortableGit 2.56.1.windows.2 and installs it under `%LOCALAPPDATA%\hermes\git` without admin rights. Hermes uses the Git Bash from the selected installation. On 32-bit Windows, the installer uses MinGit and Bash-dependent features are unavailable.
 
 > **Android / Termux:** The tested manual path is documented in the [Termux guide](https://hermes-agent.nousresearch.com/docs/getting-started/termux). On Termux, Hermes installs a curated `.[termux]` extra because the full `.[all]` extra currently pulls Android-incompatible voice dependencies.
 >
