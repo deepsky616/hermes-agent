@@ -13,8 +13,8 @@ FROM node:22-bookworm-slim@sha256:7af03b14a13c8cdd38e45058fd957bf00a72bbe17feac4
 FROM debian:13.4 AS git_source
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    ca-certificates curl gcc gettext libc6-dev libcurl4-openssl-dev \
-    libexpat1-dev libpcre2-dev libssl-dev make perl python3 xz-utils zlib1g-dev && \
+    ca-certificates cargo curl gcc gettext libc6-dev libcurl4-openssl-dev \
+    libexpat1-dev libpcre2-dev libssl-dev make perl python3 rustc xz-utils zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /tmp/git
 # hadolint ignore=DL4006
